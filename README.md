@@ -6,3 +6,4 @@ Super Smash Bros Ultimate Mod Maker is a skin mod maker making modding "easy" or
 # What you need
 
 You need to download ultimate tex cli with the [ultimate tex](https://github.com/ScanMountGoat/ultimate_tex) <---- link
+The game file (not needed)
