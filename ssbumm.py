@@ -5,6 +5,7 @@ For PNG textures, also get ultimate_tex_cli:
 https://github.com/ScanMountGoat/ultimate_tex/releases
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSettings, QSize, Qt
+from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
@@ -170,6 +171,12 @@ def build_mod(dest, files, info, tex_tool, preview="", names=None, allow=None):
                     raise ValueError("Only one PNG per portrait type.")
                 used.add(out)
                 out.parent.mkdir(parents=True, exist_ok=True)
+                # Older projects hold crops in other sizes, so fix them here
+                picture = QImage(path)
+                if picture.isNull():
+                    raise ValueError(f"Cannot open portrait: {path}")
+                if (picture.width(), picture.height()) != (162, 302):
+                    path = save_portrait(picture, chara, fighter)
                 subprocess.run([tex_tool, path, str(out), "--format",
                                 "BC7RgbaUnorm", "--no-mipmaps"],
                                check=True, capture_output=True)
@@ -323,10 +330,26 @@ def crop(parent, path, chara, label):
     return view.result(), chosen if boxes else [chara]
 
 
-def save_portrait(picture, chara):
-    if chara == 4:  # the in-battle face icon is small
-        picture = picture.scaled(128, 128, Qt.IgnoreAspectRatio,
-                                 Qt.SmoothTransformation)
+# Fighters whose battle icon is 224x224 in the game (most are 162x162)
+BIG_ICONS = set("cloud gekkouga inkling koopajr krool lucario lucas murabito "
+                "palutena peach pichu pikachu pikmin pzenigame ridley rosetta "
+                "shizue sonic szerosuit wiifit".split())
+
+
+def save_portrait(picture, chara, fighter):
+    smooth = (Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    if chara == 1:
+        picture = picture.scaled(512, 512, *smooth)
+    elif chara == 4:
+        side = 224 if fighter in BIG_ICONS else 162
+        picture = picture.scaled(side, side, *smooth)
+        if fighter == "falco":  # his icon canvas is taller
+            tall = QImage(162, 302, QImage.Format_ARGB32)
+            tall.fill(Qt.transparent)
+            painter = QPainter(tall)
+            painter.drawImage(0, 70, picture)
+            painter.end()
+            picture = tall
     elif chara == 6 and picture.width() == picture.height():
         # Centre a square crop on the wide Final Smash canvas
         wide = QImage(512, 256, QImage.Format_ARGB32)
@@ -336,6 +359,18 @@ def save_portrait(picture, chara):
         painter.drawImage(QRectF(128, 0, 256, 256), picture)
         painter.end()
         picture = wide
+    elif chara == 6:
+        picture = picture.scaled(512, 256, *smooth)
+    if chara in (3, 4):
+        # The game can stretch edge pixels outwards, so keep the edge clear
+        picture = picture.convertToFormat(QImage.Format_ARGB32)
+        painter = QPainter(picture)
+        painter.setCompositionMode(QPainter.CompositionMode_Clear)
+        w, h = picture.width(), picture.height()
+        for edge in ((0, 0, w, 2), (0, h - 2, w, 2),
+                     (0, 0, 2, h), (w - 2, 0, 2, h)):
+            painter.fillRect(*edge, Qt.transparent)
+        painter.end()
     out = Path(tempfile.mkdtemp()) / f"portrait_{chara}.png"
     return str(out) if picture.save(str(out)) else None
 
@@ -367,6 +402,47 @@ QPushButton#chip:checked, QPushButton#primary {
 """
 
 
+# The SSBUMM logo, stored here so the .exe needs no extra file
+LOGO = (
+    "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"
+    "VORK5CYII="
+)
+
+
+def logo():
+    picture = QPixmap()
+    picture.loadFromData(QByteArray.fromBase64(LOGO.encode()))
+    return picture
+
+
 def panel():
     frame = QFrame()
     frame.setObjectName("panel")
@@ -378,6 +454,31 @@ def label(text, kind="muted"):
     widget.setObjectName(kind)
     widget.setWordWrap(True)
     return widget
+
+
+def config():
+    return QSettings("SmashSkinMaker", "SmashSkinMaker")
+
+
+def search(folder, match, depth=5):
+    """First path in folder, or a few levels down, that match() accepts."""
+    for here, folders, files in os.walk(folder):
+        found = match(Path(here), folders, files)
+        if found:
+            return str(found)
+        if len(Path(here).relative_to(folder).parts) >= depth:
+            folders.clear()
+    return ""
+
+
+def find_tool(here, folders, files):
+    for name in ("ultimate_tex_cli.exe", "ultimate_tex_cli"):
+        if name in files:
+            return here / name
+
+
+def find_game(here, folders, files):
+    return here if "fighter" in folders else None
 
 
 class Window(QWidget):
@@ -447,9 +548,16 @@ class Window(QWidget):
         side = panel()
         side.setFixedWidth(180)
         nav = QVBoxLayout(side)
+        badge = QLabel()
+        badge.setPixmap(logo().scaled(
+            96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        badge.setAlignment(Qt.AlignCenter)
+        nav.addWidget(badge)
         nav.addWidget(label("SSBUMM", "title"))
         self.tabs = QStackedWidget()
         pages = QButtonGroup(self)
+
+        self.nav_buttons = []
 
         def add_page(title, page):
             number = self.tabs.addWidget(page)
@@ -460,6 +568,7 @@ class Window(QWidget):
             button.clicked.connect(
                 lambda: self.tabs.setCurrentIndex(number))
             pages.addButton(button)
+            self.nav_buttons.append(button)
             nav.addWidget(button)
 
         for title, widget in (("Portraits", self.portraits),
@@ -481,7 +590,30 @@ class Window(QWidget):
         form.addRow("Description", self.description)
         form.addRow("Preview picture", row)
         add_page("Mod details", details)
+        settings_page = QWidget()
+        options = QFormLayout(settings_page)
+        self.tool_path = label("")
+        self.game_path = label("")
+        for title, shown, key, match in (
+                ("Ultimate Tex", self.tool_path, "tex_tool", find_tool),
+                ("Game files", self.game_path, "game_folder", find_game)):
+            button = QPushButton(f"Choose a folder to search")
+            button.clicked.connect(
+                lambda _, k=key, m=match: self.locate(k, m))
+            options.addRow(title, button)
+            options.addRow("", shown)
+        self.startup = QComboBox()
+        self.startup.addItems(["Show my mods", "Go straight to the editor"])
+        self.startup.setCurrentIndex(int(config().value("classic", 0)))
+        self.startup.currentIndexChanged.connect(
+            lambda n: config().setValue("classic", n))
+        options.addRow("At startup", self.startup)
+        add_page("Settings", settings_page)
+        self.show_paths()
         nav.addStretch()
+        new = QPushButton("My mods")
+        new.clicked.connect(self.show_projects)
+        nav.addWidget(new)
         nav.addLayout(button_row(("Open", self.open_project),
                                  ("Save", self.save_project)))
 
@@ -541,6 +673,92 @@ class Window(QWidget):
                            model.modelReset):
                 signal.connect(self.update_card)
         self.update_card()
+        self.choice = choice
+
+    def show_paths(self):
+        for shown, key in ((self.tool_path, "tex_tool"),
+                           (self.game_path, "game_folder")):
+            shown.setText(config().value(key, "") or "Not set")
+
+    def locate(self, key, match):
+        folder = QFileDialog.getExistingDirectory(self, "Folder to search")
+        if not folder:
+            return
+        found = search(folder, match)
+        if found:
+            config().setValue(key, found)
+            self.show_paths()
+        else:
+            QMessageBox.warning(self, "Not found",
+                                "Nothing suitable was found in that folder.")
+
+    def recent(self):
+        saved = json.loads(config().value("recent", "[]"))
+        return [p for p in saved if Path(p).is_file()]
+
+    def remember(self, path):
+        paths = [str(path)] + [p for p in self.recent() if p != str(path)]
+        config().setValue("recent", json.dumps(paths[:15]))
+
+    def discard_ok(self):
+        return not self.entries() or QMessageBox.question(
+            self, "Leave this mod?",
+            "Changes you have not saved will be lost. Continue?"
+        ) == QMessageBox.Yes
+
+    def new_mod(self):
+        self.name.setText("My skin")
+        for field in (self.author, self.preview, self.description):
+            field.clear()
+        self.version.setText("1.0")
+        self.names = {}
+        self.show_name()
+        self.portraits.clear()
+        self.skins.clear()
+        self.nav_buttons[0].click()
+
+    def show_projects(self):
+        """Pick which mod to work on."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("My mods")
+        dialog.resize(520, 420)
+        box = QVBoxLayout(dialog)
+        box.addWidget(label("Which mod do you want to work on?", "title"))
+        projects = QListWidget()
+        for path in self.recent():
+            item = QListWidgetItem(f"{Path(path).stem}\n{path}")
+            item.setData(Qt.UserRole, path)
+            projects.addItem(item)
+        if not projects.count():
+            box.addWidget(label("Saved mods will appear here."))
+        box.addWidget(projects)
+
+        def open_item(item):
+            if item and self.discard_ok():
+                self.open_project(item.data(Qt.UserRole))
+                dialog.accept()
+
+        def create():
+            if self.discard_ok():
+                self.new_mod()
+                dialog.accept()
+
+        def browse():
+            if self.discard_ok() and self.open_project():
+                dialog.accept()
+
+        projects.itemDoubleClicked.connect(open_item)
+        buttons = QHBoxLayout()
+        for text, action in (
+                ("New mod", create),
+                ("Open selected", lambda: open_item(projects.currentItem())),
+                ("Browse", browse),
+                ("Just the editor", dialog.reject)):
+            button = QPushButton(text)
+            button.clicked.connect(action)
+            buttons.addWidget(button)
+        box.addLayout(buttons)
+        dialog.exec()
 
     def update_card(self, *_):
         picture = QPixmap(self.preview.text())
@@ -584,7 +802,7 @@ class Window(QWidget):
 
     def add(self, paths):
         tab = self.tabs.currentIndex()
-        if tab == 2:
+        if tab >= 2:
             return
         label = self.target.currentText() if tab == 0 else "In-match skin"
         target = TARGETS[label]
@@ -603,7 +821,7 @@ class Window(QWidget):
             picture, chosen = cropped
             for name, chara in TARGETS.items():
                 if chara in chosen:
-                    out = save_portrait(picture, chara)
+                    out = save_portrait(picture, chara, FIGHTERS[who])
                     if out:
                         self.replace_portrait(chara, who, slot)
                         self.add_item(name, p, out, chara, who, slot)
@@ -716,11 +934,12 @@ class Window(QWidget):
                 "names": self.names, "preview": preview, "version": self.version.text(),
                 "description": self.description.toPlainText(),
             }, indent=2), encoding="utf-8")
+            self.remember(path)
         except OSError as error:
             QMessageBox.critical(self, "Could not save", str(error))
 
-    def open_project(self):
-        path = QFileDialog.getOpenFileName(
+    def open_project(self, path=None):
+        path = path or QFileDialog.getOpenFileName(
             self, "Open project", "", "Skin project (*.json)")[0]
         if not path:
             return
@@ -764,6 +983,8 @@ class Window(QWidget):
             self.add_item(*entry)
         if missing:
             QMessageBox.warning(self, "Missing files", "\n".join(missing))
+        self.remember(path)
+        return True
 
     def export(self):
         name = "".join(c for c in self.name.text()
@@ -782,8 +1003,14 @@ class Window(QWidget):
             return
         tool = None
         if any(e[0].lower().endswith(".png") for e in files):
-            tool = shutil.which("ultimate_tex_cli") or QFileDialog.getOpenFileName(
-                self, "Find ultimate_tex_cli")[0]
+            tool = config().value("tex_tool", "")
+            if not Path(tool).is_file():
+                tool = (shutil.which("ultimate_tex_cli")
+                        or QFileDialog.getOpenFileName(
+                            self, "Find ultimate_tex_cli")[0])
+            if tool:
+                config().setValue("tex_tool", tool)
+                self.show_paths()
             if not tool:
                 return
         parent = QFileDialog.getExistingDirectory(self, "Export to")
@@ -828,6 +1055,9 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
+    app.setWindowIcon(QIcon(logo()))
     window = Window()
     window.show()
+    if window.startup.currentIndex() == 0:
+        window.show_projects()
     sys.exit(app.exec())
