@@ -7,19 +7,22 @@ https://github.com/ScanMountGoat/ultimate_tex/releases
 import json
 import os
 import shutil
+import string
 import subprocess
 import sys
 import tempfile
+import time
+import wave
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtCore import QStandardPaths, QUrl, QByteArray, QPointF, QRectF, QSettings, QSize, Qt, QTimer
+from PySide6.QtGui import QDesktopServices, QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
-    QButtonGroup, QFrame,
+    QButtonGroup, QMenu, QColorDialog, QFrame, QInputDialog,
 )
 
 # "Display name:folder name" as the game uses it
@@ -151,12 +154,50 @@ def conflicts(root, dest):
     return result
 
 
+def convert_song(source, out, loop_start):
+    """Turn a song into the nus3audio file the game plays."""
+    if source.suffix.lower() == ".nus3audio":
+        shutil.copy2(source, out)
+        return
+    vgaudio = config().value("vgaudio", "")
+    nus3audio = config().value("nus3audio", "")
+    if not (Path(vgaudio).is_file() and Path(nus3audio).is_file()):
+        raise ValueError("Set VGAudioCli and nus3audio in Settings first.")
+    try:
+        with wave.open(str(source)) as song:
+            rate, length = song.getframerate(), song.getnframes()
+    except (wave.Error, EOFError):
+        raise ValueError(f"Save {source.name} as a 16-bit PCM WAV.")
+    if rate != 48000:
+        raise ValueError(f"{source.name} must be 48000 Hz, not {rate}.")
+    start = int(loop_start * rate)
+    if not 0 <= start < length:
+        raise ValueError("The loop start is past the end of the song.")
+    with tempfile.TemporaryDirectory() as tmp:
+        lopus = Path(tmp) / "song.lopus"
+        subprocess.run(
+            [vgaudio, "-i", str(source), "-o", str(lopus),
+             "-l", f"{start}-{length}", "--bitrate", "64000", "--CBR",
+             "--opusheader", "namco"], check=True, capture_output=True)
+        subprocess.run(
+            [nus3audio, "-n", "-A", out.stem, str(lopus), "-w", str(out)],
+            check=True, capture_output=True)
+
+
 def build_mod(dest, files, info, tex_tool, preview="", names=None, allow=None):
     """Build into a temporary folder, so a failed export leaves nothing."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "mod"
         used = set()
         for path, chara, who, slot in files:
+            if chara == "bgm":  # who is the song id, slot the loop start
+                out = root / "stream;" / "sound" / "bgm" / f"{who}.nus3audio"
+                if out in used:
+                    raise ValueError(f"Two songs both replace {who}.")
+                used.add(out)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                convert_song(Path(path), out, float(slot))
+                continue
             fighter = FIGHTERS[who]
             base = root / "fighter" / fighter
             src = Path(path)
@@ -393,6 +434,9 @@ QListWidget::item:selected { background: #3a4270; }
 QPushButton { background: #2b3150; border: 1px solid #2b3150;
     border-radius: 8px; padding: 8px 14px; }
 QPushButton:hover { background: #363e66; }
+QMenu { background: #1f2438; border: 1px solid #323957; }
+QMenu::item { padding: 8px 18px; }
+QMenu::item:selected { background: #363e66; }
 QPushButton:focus { border-color: #ffc53d; }
 QPushButton#nav { text-align: left; background: transparent; padding: 12px; }
 QPushButton#nav:checked { background: #2b3150; border-left: 4px solid #ffc53d; }
@@ -481,6 +525,19 @@ def find_game(here, folders, files):
     return here if "fighter" in folders else None
 
 
+def tint(image, colour):
+    """Recolour a texture, keeping its shading and transparency."""
+    image = image.convertToFormat(QImage.Format_RGBA8888)
+    data = bytearray(image.constBits())
+    shade = bytes(data[1::4])  # green stands in for brightness
+    for channel, value in enumerate(
+            (colour.red(), colour.green(), colour.blue())):
+        table = bytes(i * value // 255 for i in range(256))
+        data[channel::4] = shade.translate(table)
+    return QImage(data, image.width(), image.height(),
+                  image.bytesPerLine(), image.format()).copy()
+
+
 class Window(QWidget):
     def __init__(self):
         super().__init__()
@@ -500,6 +557,7 @@ class Window(QWidget):
         self.target.addItems([k for k, v in TARGETS.items() if v is not None])
         self.portraits = QListWidget()
         self.skins = QListWidget()
+        self.music = QListWidget()
         self.portraits.setIconSize(QSize(96, 96))
         for widget in (self.portraits, self.skins):
             widget.setSelectionMode(QListWidget.ExtendedSelection)
@@ -602,6 +660,17 @@ class Window(QWidget):
                 lambda _, k=key, m=match: self.locate(k, m))
             options.addRow(title, button)
             options.addRow("", shown)
+        self.audio_paths = {}
+        for title, key, names in (
+                ("VGAudioCli", "vgaudio", ("VGAudioCli.exe",)),
+                ("nus3audio", "nus3audio", ("nus3audio.exe",))):
+            button = QPushButton("Choose a folder to search")
+            button.clicked.connect(
+                lambda _, k=key, n=names: self.locate(k, lambda here, d, f: next(
+                    (here / x for x in n if x in f), None)))
+            self.audio_paths[key] = label("")
+            options.addRow(title, button)
+            options.addRow("", self.audio_paths[key])
         self.startup = QComboBox()
         self.startup.addItems(["Show my mods", "Go straight to the editor"])
         self.startup.setCurrentIndex(int(config().value("classic", 0)))
@@ -609,13 +678,36 @@ class Window(QWidget):
             lambda n: config().setValue("classic", n))
         options.addRow("At startup", self.startup)
         add_page("Settings", settings_page)
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.addLayout(button_row(("Show this costume's textures",
+                                  self.load_textures)))
+        self.textures = QListWidget()
+        self.textures.setViewMode(QListWidget.IconMode)
+        self.textures.setResizeMode(QListWidget.Adjust)
+        self.textures.setIconSize(QSize(96, 96))
+        box.addWidget(self.textures)
+        box.addLayout(button_row(("Recolour", self.recolour),
+                                 ("Use my picture", self.swap_texture),
+                                 ("Edit in another app", self.edit_texture)))
+        add_page("Textures", page)
+        songs = QWidget()
+        box = QVBoxLayout(songs)
+        box.addWidget(self.music)
+        box.addLayout(button_row(("Add song", self.add_song),
+                                 ("Remove selected", self.remove_song)))
+        add_page("Music", songs)
+        # A list from one costume must not be used for another
+        self.fighter.currentTextChanged.connect(self.textures.clear)
+        self.slot.currentTextChanged.connect(self.textures.clear)
         self.show_paths()
         nav.addStretch()
         new = QPushButton("My mods")
         new.clicked.connect(self.show_projects)
         nav.addWidget(new)
-        nav.addLayout(button_row(("Open", self.open_project),
-                                 ("Save", self.save_project)))
+        nav.addLayout(button_row(("Open", self.open_project)))
+        nav.addLayout(button_row(("Save", self.save_project),
+                                 ("Save as", self.save_as)))
 
         # Middle: fighter, costume chips, then the current page
         top = panel()
@@ -657,6 +749,15 @@ class Window(QWidget):
         export.setObjectName("primary")
         export.clicked.connect(self.export)
         info.addWidget(export)
+        install = QPushButton("Install")
+        menu = QMenu(install)
+        menu.addAction("To SD card (Hekate or card reader)",
+                       lambda: self.install(self.sd_card))
+        menu.addAction("To emulator",
+                       lambda: self.install(self.emulator))
+        menu.addAction("ZIP (for DBI or MOSAIC)", self.export_zip)
+        install.setMenu(menu)
+        info.addWidget(install)
 
         layout = QHBoxLayout(self)
         for part in (side, middle, card):
@@ -667,17 +768,24 @@ class Window(QWidget):
 
         for field in (self.name, self.author, self.version, self.preview):
             field.textChanged.connect(self.update_card)
-        for widget in (self.portraits, self.skins):
+        for widget in (self.portraits, self.skins, self.music):
             model = widget.model()
             for signal in (model.rowsInserted, model.rowsRemoved,
                            model.modelReset):
                 signal.connect(self.update_card)
         self.update_card()
         self.choice = choice
+        self.save_error = ""
+        self.fresh()
+        timer = QTimer(self)
+        timer.timeout.connect(self.autosave)
+        timer.start(30000)
 
     def show_paths(self):
         for shown, key in ((self.tool_path, "tex_tool"),
                            (self.game_path, "game_folder")):
+            shown.setText(config().value(key, "") or "Not set")
+        for key, shown in getattr(self, "audio_paths", {}).items():
             shown.setText(config().value(key, "") or "Not set")
 
     def locate(self, key, match):
@@ -692,18 +800,151 @@ class Window(QWidget):
             QMessageBox.warning(self, "Not found",
                                 "Nothing suitable was found in that folder.")
 
+    def add_song(self):
+        path = QFileDialog.getOpenFileName(
+            self, "Your song", "", "Songs (*.wav *.nus3audio)")[0]
+        if not path:
+            return
+        game = config().value("game_folder", "")
+        folder = Path(game) / "stream;" / "sound" / "bgm" if game else None
+        song = ""
+        if folder and folder.is_dir():
+            song = Path(QFileDialog.getOpenFileName(
+                self, "Which game song should it replace?", str(folder),
+                "Game songs (bgm_*.nus3audio)")[0]).stem
+        else:
+            song = QInputDialog.getText(
+                self, "Which game song?",
+                "Song file name, such as bgm_crs01_menu")[0].strip()
+            song = song.removesuffix(".nus3audio")
+        if not song:
+            return
+        if not (song.startswith("bgm_") and song.replace("_", "").isalnum()):
+            QMessageBox.warning(self, "Not a song name",
+                                "Game song names start with bgm_.")
+            return
+        start = 0.0
+        if path.lower().endswith(".wav"):
+            start, ok = QInputDialog.getDouble(
+                self, "Loop", "Loop back to (seconds):", 0, 0, 3600, 3)
+            if not ok:
+                return
+        for row in reversed(range(self.music.count())):
+            if self.music.item(row).data(Qt.UserRole)[2] == song:
+                self.music.takeItem(row)
+        self.add_item("Music", path, path, "bgm", song, start)
+
+    def remove_song(self):
+        for item in self.music.selectedItems():
+            self.music.takeItem(self.music.row(item))
+
+    def load_textures(self):
+        game = config().value("game_folder", "")
+        tool = config().value("tex_tool", "")
+        if not Path(tool).is_file() or not game:
+            QMessageBox.warning(self, "Set up first",
+                                "Choose Ultimate Tex and game files in Settings.")
+            return
+        folder = (Path(game) / "fighter" / FIGHTERS[self.fighter.currentText()]
+                  / "model" / "body" / self.slot.currentText())
+        self.textures.clear()
+        previews, failed = Path(tempfile.mkdtemp()), 0
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        for source in sorted(folder.glob("*.nutexb")):
+            png = previews / f"{source.stem}.png"
+            try:
+                subprocess.run([tool, str(source), str(png)],
+                               check=True, capture_output=True)
+            except (OSError, subprocess.CalledProcessError):
+                failed += 1
+                continue
+            item = QListWidgetItem(QIcon(str(png)), source.stem)
+            item.setData(Qt.UserRole, str(png))
+            self.textures.addItem(item)
+        QApplication.restoreOverrideCursor()
+        if not self.textures.count() or failed:
+            QMessageBox.warning(
+                self, "Textures",
+                f"{self.textures.count()} loaded, {failed} failed.\n{folder}")
+
+    def working_copy(self):
+        """An editable PNG of the selected texture, named like the original."""
+        item = self.textures.currentItem()
+        if not item:
+            QMessageBox.warning(self, "No texture", "Select a texture first.")
+            return None
+        documents = QStandardPaths.writableLocation(
+            QStandardPaths.DocumentsLocation)
+        copy = (Path(documents) / "SSBUMM" / "textures"
+                / FIGHTERS[self.fighter.currentText()]
+                / self.slot.currentText() / f"{item.text()}.png")
+        try:
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            if not copy.exists():
+                shutil.copy2(item.data(Qt.UserRole), copy)
+        except OSError as error:
+            QMessageBox.critical(self, "Cannot copy texture", str(error))
+            return None
+        return copy
+
+    def use_texture(self, copy, picture=None):
+        if picture is not None:
+            if not picture.save(str(copy)):
+                QMessageBox.warning(self, "Cannot save", str(copy))
+                return
+            self.textures.currentItem().setIcon(
+                QIcon(QPixmap.fromImage(picture)))
+        who, slot = self.fighter.currentText(), self.slot.currentText()
+        if [str(copy), None, who, slot] not in self.entries():
+            self.add_item("In-match skin", str(copy), str(copy), None,
+                          who, slot)
+
+    def recolour(self):
+        copy = self.working_copy()
+        if not copy:
+            return
+        colour = QColorDialog.getColor(parent=self)
+        if colour.isValid():
+            # Start from the original, so colours do not pile up
+            original = self.textures.currentItem().data(Qt.UserRole)
+            self.use_texture(copy, tint(QImage(original), colour))
+
+    def swap_texture(self):
+        copy = self.working_copy()
+        if not copy:
+            return
+        path = QFileDialog.getOpenFileName(
+            self, "Your picture", "", "Pictures (*.png *.jpg *.jpeg)")[0]
+        if not path:
+            return
+        picture = QImage(path)
+        if picture.isNull():
+            QMessageBox.warning(self, "Cannot open picture", path)
+            return
+        size = QImage(self.textures.currentItem().data(Qt.UserRole)).size()
+        self.use_texture(copy, picture.scaled(
+            size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+
+    def edit_texture(self):
+        copy = self.working_copy()
+        if copy:
+            self.use_texture(copy)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(copy)))
+
     def recent(self):
         saved = json.loads(config().value("recent", "[]"))
-        return [p for p in saved if Path(p).is_file()]
+        # Write every path the same way, so one file is listed only once
+        paths = dict.fromkeys(str(Path(p)) for p in saved)
+        return [p for p in paths if Path(p).is_file()]
 
     def remember(self, path):
-        paths = [str(path)] + [p for p in self.recent() if p != str(path)]
+        path = str(Path(path))
+        paths = [path] + [p for p in self.recent() if p != path]
         config().setValue("recent", json.dumps(paths[:15]))
 
     def discard_ok(self):
-        return not self.entries() or QMessageBox.question(
-            self, "Leave this mod?",
-            "Changes you have not saved will be lost. Continue?"
+        return self.autosave() or QMessageBox.question(
+            self, "Could not autosave", "Continue and lose your changes?"
         ) == QMessageBox.Yes
 
     def new_mod(self):
@@ -715,13 +956,16 @@ class Window(QWidget):
         self.show_name()
         self.portraits.clear()
         self.skins.clear()
+        self.music.clear()
+        self.textures.clear()
         self.nav_buttons[0].click()
+        self.fresh()
 
     def show_projects(self):
         """Pick which mod to work on."""
         dialog = QDialog(self)
         dialog.setWindowTitle("My mods")
-        dialog.resize(520, 420)
+        dialog.resize(640, 420)
         box = QVBoxLayout(dialog)
         box.addWidget(label("Which mod do you want to work on?", "title"))
         projects = QListWidget()
@@ -747,12 +991,27 @@ class Window(QWidget):
             if self.discard_ok() and self.open_project():
                 dialog.accept()
 
+        def forget():
+            item = projects.currentItem()
+            if not item or not item.isSelected():
+                return
+            if QMessageBox.question(
+                    dialog, "Remove from list?",
+                    "Take this mod off the list? Its files are not deleted."
+            ) != QMessageBox.Yes:
+                return
+            path = item.data(Qt.UserRole)
+            config().setValue("recent", json.dumps(
+                [p for p in self.recent() if p != path]))
+            projects.takeItem(projects.row(item))
+
         projects.itemDoubleClicked.connect(open_item)
         buttons = QHBoxLayout()
         for text, action in (
                 ("New mod", create),
                 ("Open selected", lambda: open_item(projects.currentItem())),
                 ("Browse", browse),
+                ("Remove selected", forget),
                 ("Just the editor", dialog.reject)):
             button = QPushButton(text)
             button.clicked.connect(action)
@@ -772,10 +1031,11 @@ class Window(QWidget):
             f"Version {self.version.text()}\n"
             f"Author: {self.author.text() or 'not set'}\n"
             f"Portraits: {self.portraits.count()}\n"
-            f"Skin files: {self.skins.count()}")
+            f"Skin files: {self.skins.count()}\n"
+            f"Songs: {self.music.count()}")
 
     def items(self):
-        return [w.item(i) for w in (self.portraits, self.skins)
+        return [w.item(i) for w in (self.portraits, self.skins, self.music)
                 for i in range(w.count())]
 
     def store_name(self, text):
@@ -830,6 +1090,10 @@ class Window(QWidget):
         item = QListWidgetItem(f"{who} {slot}  |  {label}  |  {shown}")
         item.setData(Qt.UserRole, [path, chara, who, slot])
         item.setData(Qt.UserRole + 1, [label, shown])
+        if chara == "bgm":
+            item.setText(f"{who}  |  loops from {slot}s  |  {shown}")
+            self.music.addItem(item)
+            return
         if chara is not None:
             item.setIcon(QIcon(path))
         (self.skins if chara is None else self.portraits).addItem(item)
@@ -900,48 +1164,116 @@ class Window(QWidget):
         else:
             QMessageBox.warning(self, "No crop yet", "Add a portrait first.")
 
+    def state(self):
+        """Everything a project holds, to tell when something changed."""
+        return json.dumps([
+            self.name.text(), self.author.text(), self.version.text(),
+            self.description.toPlainText(), self.preview.text(), self.names,
+            self.fighter.currentText(), self.slot.currentText(),
+            self.entries()])
+
+    def write_project(self, path):
+        folder = path.parent / f"{path.stem}_files"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+
+            def keep(source, filename):
+                folder.mkdir(exist_ok=True)
+                data = Path(source).read_bytes()
+                (folder / filename).write_bytes(data)
+                return str((folder / filename).relative_to(path.parent))
+
+            entries = []
+            for item in self.items():
+                source, chara, who, slot = item.data(Qt.UserRole)
+                label, shown = item.data(Qt.UserRole + 1)
+                if isinstance(chara, int):  # cropped pictures are temporary
+                    source = keep(
+                        source,
+                        f"portrait_{FIGHTERS[who]}_{slot}_{chara}.png")
+                entries.append([label, shown, source, chara, who, slot])
+            preview = self.preview.text()
+            if preview:
+                preview = keep(preview, f"preview{Path(preview).suffix}")
+            # Write beside the file first, so a crash cannot truncate it
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps({
+                "name": self.name.text(), "author": self.author.text(),
+                "fighter": self.fighter.currentText(),
+                "slot": self.slot.currentText(), "files": entries,
+                "names": self.names, "preview": preview,
+                "version": self.version.text(),
+                "description": self.description.toPlainText(),
+            }, indent=2), encoding="utf-8")
+            temporary.replace(path)
+        except OSError as error:
+            self.save_error = str(error)
+            return False
+        self.saved = self.state()
+        self.remember(path)
+        return True
+
     def save_project(self):
+        if not self.project:
+            return self.save_as()
+        if not self.write_project(self.project):
+            QMessageBox.critical(self, "Could not save", self.save_error)
+        self.show_title()
+
+    def save_as(self):
         path = QFileDialog.getSaveFileName(
             self, "Save project", "", "Skin project (*.json)")[0]
         if not path:
             return
         path = Path(path).with_suffix(".json")
-        folder = path.parent / f"{path.stem}_files"
-        try:
-            entries = []
-            for item in self.items():
-                source, chara, who, slot = item.data(Qt.UserRole)
-                label, shown = item.data(Qt.UserRole + 1)
-                if chara is not None:
-                    # Cropped pictures are temporary, so keep a copy
-                    folder.mkdir(exist_ok=True)
-                    copy = folder / f"portrait_{FIGHTERS[who]}_{slot}_{chara}.png"
-                    data = Path(source).read_bytes()
-                    copy.write_bytes(data)
-                    source = str(copy.relative_to(path.parent))
-                entries.append([label, shown, source, chara, who, slot])
-            preview = self.preview.text()
-            if preview:
-                folder.mkdir(exist_ok=True)
-                copy = folder / f"preview{Path(preview).suffix}"
-                data = Path(preview).read_bytes()
-                copy.write_bytes(data)
-                preview = str(copy.relative_to(path.parent))
-            path.write_text(json.dumps({
-                "name": self.name.text(), "author": self.author.text(),
-                "fighter": self.fighter.currentText(),
-                "slot": self.slot.currentText(), "files": entries,
-                "names": self.names, "preview": preview, "version": self.version.text(),
-                "description": self.description.toPlainText(),
-            }, indent=2), encoding="utf-8")
-            self.remember(path)
-        except OSError as error:
-            QMessageBox.critical(self, "Could not save", str(error))
+        if self.write_project(path):
+            self.project = path
+        else:
+            QMessageBox.critical(self, "Could not save", self.save_error)
+        self.show_title()
+
+    def drafts(self):
+        documents = QStandardPaths.writableLocation(
+            QStandardPaths.DocumentsLocation)
+        return Path(documents) / "SSBUMM" / "drafts"
+
+    def autosave(self):
+        """Save quietly. Returns False only if unsaved work could be lost."""
+        if self.state() == self.saved:
+            return True
+        path = self.project or self.draft
+        if not path:  # never saved: keep it as a draft
+            path = self.draft = (
+                self.drafts() / f"draft {time.strftime('%Y-%m-%d %H%M%S')}.json")
+        done = self.write_project(path)
+        self.show_title("" if done else " (autosave failed)")
+        return done
+
+    def show_title(self, note=""):
+        current = self.project.stem if self.project else "not saved yet"
+        self.setWindowTitle(
+            f"SSBUMM - Super Smash Bros Ultimate Mod Maker - {current}{note}")
+
+    def fresh(self, project=None, draft=None):
+        """Remember what is on screen as unchanged."""
+        self.project, self.draft = project, draft
+        self.saved = self.state()
+        self.show_title()
+
+    def closeEvent(self, event):
+        if self.autosave() or QMessageBox.question(
+                self, "Could not autosave", "Close and lose your changes?"
+        ) == QMessageBox.Yes:
+            event.accept()
+        else:
+            event.ignore()
 
     def open_project(self, path=None):
         path = path or QFileDialog.getOpenFileName(
             self, "Open project", "", "Skin project (*.json)")[0]
         if not path:
+            return
+        if not self.discard_ok():
             return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -949,9 +1281,9 @@ class Window(QWidget):
             for label, shown, source, chara, *place in data["files"]:
                 # Older projects had one fighter and slot for everything
                 who, slot = place or (data["fighter"], data["slot"])
-                if who not in FIGHTERS:
+                if chara != "bgm" and who not in FIGHTERS:
                     raise ValueError(f"Unknown fighter: {who}")
-                if chara is not None:
+                if isinstance(chara, int):
                     source = str(Path(path).parent / source)
                 if Path(source).is_file():
                     entries.append((label, shown, source, chara, who, slot))
@@ -979,14 +1311,76 @@ class Window(QWidget):
         self.description.setPlainText(data.get("description", ""))
         self.portraits.clear()
         self.skins.clear()
+        self.music.clear()
         for entry in entries:
             self.add_item(*entry)
         if missing:
             QMessageBox.warning(self, "Missing files", "\n".join(missing))
         self.remember(path)
+        opened = Path(path)
+        if opened.parent == self.drafts():
+            self.fresh(draft=opened)
+        else:
+            self.fresh(project=opened)
+        if missing:  # do not autosave over the file and forget these
+            self.project = self.draft = None
+            self.show_title()
         return True
 
-    def export(self):
+    def sd_card(self):
+        """The mods folder on a connected card that has Atmosphere."""
+        cards = [f"{d}:/" for d in string.ascii_uppercase
+                 if Path(f"{d}:/atmosphere").is_dir()]
+        if len(cards) == 1:
+            card = cards[0]
+        elif cards:
+            card, ok = QInputDialog.getItem(
+                self, "Which card?", "Drive:", cards, 0, False)
+            if not ok:
+                return None
+        else:
+            card = QFileDialog.getExistingDirectory(
+                self, "No card found. Select the SD card's drive")
+        return Path(card) / "ultimate" / "mods" if card else None
+
+    def emulator(self):
+        folder = config().value("emulator_sd", "")
+        if not Path(folder).is_dir():
+            folder = QFileDialog.getExistingDirectory(
+                self, "Select your emulator's SD card folder")
+            if folder:
+                config().setValue("emulator_sd", folder)
+        return Path(folder) / "ultimate" / "mods" if folder else None
+
+    def install(self, find):
+        mods = find()
+        if not mods:
+            return
+        try:
+            mods.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            QMessageBox.critical(self, "Cannot install", str(error))
+            return
+        self.export(mods)
+
+    def export_zip(self):
+        target = QFileDialog.getSaveFileName(
+            self, "Save ZIP", f"{self.name.text()}.zip", "ZIP (*.zip)")[0]
+        if not target:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = self.export(Path(tmp), quiet=True)
+            if not mod:
+                return
+            try:
+                archive = shutil.make_archive(
+                    str(Path(target).with_suffix("")), "zip", tmp, mod.name)
+            except OSError as error:
+                QMessageBox.critical(self, "Cannot save ZIP", str(error))
+                return
+        QMessageBox.information(self, "ZIP ready", archive)
+
+    def export(self, parent=None, quiet=False):
         name = "".join(c for c in self.name.text()
                        if c.isalnum() or c in " -_").strip()
         files = self.entries()
@@ -1013,7 +1407,7 @@ class Window(QWidget):
                 self.show_paths()
             if not tool:
                 return
-        parent = QFileDialog.getExistingDirectory(self, "Export to")
+        parent = parent or QFileDialog.getExistingDirectory(self, "Export to")
         if not parent:
             return
         dest = Path(parent) / name
@@ -1042,13 +1436,14 @@ class Window(QWidget):
                 return
         except subprocess.CalledProcessError as error:
             detail = error.stderr.decode(errors="replace")
-            QMessageBox.critical(self, "Texture conversion failed", detail)
+            QMessageBox.critical(self, "Conversion failed", detail)
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "Export failed", str(error))
         else:
-            QMessageBox.information(
-                self, "Exported",
-                f"Copy this folder to ultimate/mods on your SD card:\n{dest}")
+            if not quiet:
+                QMessageBox.information(
+                    self, "Done", f"Your mod is in:\n{dest}")
+            return dest
 
 
 if __name__ == "__main__":
