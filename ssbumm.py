@@ -4,6 +4,7 @@ Setup: pip install PySide6
 For PNG textures, also get ultimate_tex_cli:
 https://github.com/ScanMountGoat/ultimate_tex/releases
 """
+import hashlib
 import json
 import os
 import shutil
@@ -18,11 +19,11 @@ from xml.sax.saxutils import escape
 from pathlib import Path
 
 from PySide6.QtCore import QStandardPaths, QUrl, QByteArray, QPointF, QRectF, QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QDesktopServices, QColor, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtGui import QFontMetricsF, QTransform, QFont, QBrush, QPen, QDesktopServices, QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
-    QButtonGroup, QMenu, QColorDialog, QFrame, QInputDialog,
+    QButtonGroup, QScrollArea, QSpinBox, QMenu, QColorDialog, QFrame, QInputDialog,
 )
 
 # "Display name:folder name" as the game uses it
@@ -437,6 +438,9 @@ QPushButton:hover { background: #363e66; }
 QMenu { background: #1f2438; border: 1px solid #323957; }
 QMenu::item { padding: 8px 18px; }
 QMenu::item:selected { background: #363e66; }
+QSpinBox { background: #141829; border: 1px solid #323957; padding: 4px; }
+QScrollArea, QScrollArea > QWidget#qt_scrollarea_viewport {
+    background: #141829; border: none; }
 QPushButton:focus { border-color: #ffc53d; }
 QPushButton#nav { text-align: left; background: transparent; padding: 12px; }
 QPushButton#nav:checked { background: #2b3150; border-left: 4px solid #ffc53d; }
@@ -536,6 +540,379 @@ def tint(image, colour):
         data[channel::4] = shade.translate(table)
     return QImage(data, image.width(), image.height(),
                   image.bytesPerLine(), image.format()).copy()
+
+
+class PaintCanvas(QWidget):
+    """Left-drag paints, right-click picks up a colour."""
+
+    def __init__(self, start, original):
+        super().__init__()
+        # Paint on colours only; the transparency is put back on saving
+        self.image = start.convertToFormat(QImage.Format_RGB32)
+        self.original = original.convertToFormat(QImage.Format_RGB32)
+        self.alpha = start.convertToFormat(QImage.Format_RGBA8888)
+        self.colour, self.size_px = QColor("#ff0000"), 12
+        self.restore, self.zoom = False, 1
+        self.history, self.last = [], None
+        self.tool, self.tolerance = "Brush", 30
+        self.texts, self.selected, self.grab_offset = [], None, None
+        self.on_select = lambda: None
+        self.on_tool = self.set_tool
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.set_zoom(max(1, 512 // max(1, start.width())))
+
+    def set_zoom(self, zoom):
+        self.zoom = zoom
+        self.setFixedSize(self.image.size() * zoom)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.scale(self.zoom, self.zoom)
+        painter.drawImage(0, 0, self.image)
+        self.draw_texts(painter, outline=True)
+
+    def stroke(self, point):
+        painter = QPainter(self.image)
+        brush = QBrush(self.original if self.restore else self.colour)
+        painter.setPen(QPen(brush, self.size_px, Qt.SolidLine, Qt.RoundCap,
+                            Qt.RoundJoin))
+        if point == self.last:
+            painter.drawPoint(point)
+        else:
+            painter.drawLine(self.last, point)
+        painter.end()
+        self.last = point
+        self.update()
+
+    def set_tool(self, tool):
+        self.tool = tool
+
+    def keep_history(self):
+        state = (self.image.copy(), [dict(t) for t in self.texts])
+        self.history = self.history[-29:] + [state]
+
+    def fill(self, x, y):
+        """Replace the touching area of similar colour."""
+        width, height = self.image.width(), self.image.height()
+        if not (0 <= x < width and 0 <= y < height):
+            return
+        self.keep_history()
+        pixels = memoryview(self.image.bits()).cast("I")
+        target = pixels[y * width + x]
+        tr, tg, tb = target >> 16 & 255, target >> 8 & 255, target & 255
+        new, limit = self.colour.rgb(), self.tolerance
+        seen = bytearray(width * height)
+
+        def matches(i):
+            p = pixels[i]
+            return (not seen[i] and abs((p >> 16 & 255) - tr) <= limit
+                    and abs((p >> 8 & 255) - tg) <= limit
+                    and abs((p & 255) - tb) <= limit)
+
+        stack = [y * width + x]
+        while stack:
+            i = stack.pop()
+            if not matches(i):
+                continue
+            # Fill the whole run on this row, then look above and below
+            row = i - i % width
+            left = right = i
+            while left > row and matches(left - 1):
+                left -= 1
+            while right < row + width - 1 and matches(right + 1):
+                right += 1
+            for j in range(left, right + 1):
+                pixels[j] = new
+                seen[j] = 1
+            for offset in (-width, width):
+                if 0 <= row + offset < width * height:
+                    inside = False
+                    for j in range(left + offset, right + offset + 1):
+                        found = matches(j)
+                        if found and not inside:
+                            stack.append(j)
+                        inside = found
+        pixels.release()
+        self.update()
+
+    @staticmethod
+    def font(item):
+        font = QFont("Arial")
+        font.setPixelSize(max(8, item["size"]))
+        font.setBold(True)
+        return font
+
+    def box(self, item):
+        """The text's rectangle, centred on zero."""
+        box = QFontMetricsF(self.font(item)).boundingRect(item["text"])
+        box.moveCenter(QPointF(0, 0))
+        return box.adjusted(-3, -3, 3, 3)
+
+    def transform(self, item):
+        move = QTransform()
+        move.translate(item["pos"].x(), item["pos"].y())
+        move.rotate(item["angle"])
+        move.scale(-1 if item["mirror"] else 1, 1)
+        return move
+
+    def draw_texts(self, painter, outline=False):
+        painter.setRenderHint(QPainter.Antialiasing)
+        for item in self.texts:
+            painter.save()
+            painter.setTransform(self.transform(item), True)
+            painter.setFont(self.font(item))
+            painter.setPen(item["colour"])
+            painter.drawText(self.box(item), Qt.AlignCenter, item["text"])
+            if outline and item is self.selected:
+                painter.setPen(QPen(QColor("#ffc53d"), 0, Qt.DashLine))
+                painter.drawRect(self.box(item))
+            painter.restore()
+
+    def text_at(self, point):
+        for item in reversed(self.texts):
+            local = self.transform(item).inverted()[0].map(point)
+            if self.box(item).contains(local):
+                return item
+        return None
+
+    def select(self, item):
+        self.selected = item
+        self.on_select()
+        self.update()
+
+    def add_text(self, point, text):
+        self.keep_history()
+        item = {"text": text, "pos": point, "size": max(8, self.size_px),
+                "colour": QColor(self.colour), "angle": 0, "mirror": False}
+        self.texts.append(item)
+        self.select(item)
+
+    def change(self, key, value):
+        """Apply a setting to the selected text, if there is one."""
+        if self.selected and self.selected[key] != value:
+            self.keep_history()
+            index = self.texts.index(self.selected)
+            self.selected[key] = value
+            self.selected = self.texts[index]
+            self.update()
+
+    def delete_text(self):
+        if self.selected:
+            self.keep_history()
+            self.texts.remove(self.selected)
+            self.select(None)
+
+    def keyPressEvent(self, event):
+        arrows = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0),
+                  Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}
+        if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            self.delete_text()
+        elif self.selected and event.key() in arrows:
+            self.change("pos", self.selected["pos"]
+                        + QPointF(*arrows[event.key()]))
+        else:
+            super().keyPressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self.tool == "Text" and self.selected:
+            text, ok = QInputDialog.getText(
+                self, "Edit text", "Text:", text=self.selected["text"])
+            if ok and text:
+                self.change("text", text)
+
+    def mouseReleaseEvent(self, event):
+        self.grab_offset = None
+
+    def mousePressEvent(self, event):
+        point = event.position() / self.zoom
+        if event.button() == Qt.LeftButton and self.text_at(point):
+            self.on_tool("Text")
+        if event.button() == Qt.LeftButton and self.tool == "Fill":
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            self.fill(int(point.x()), int(point.y()))
+            QApplication.restoreOverrideCursor()
+            return
+        if event.button() == Qt.LeftButton and self.tool == "Text":
+            item = self.text_at(point)
+            had_selection = self.selected is not None
+            self.select(item)
+            if item:
+                self.keep_history()
+                self.grab_offset = item["pos"] - point
+                return
+            if had_selection:
+                return
+            text, ok = QInputDialog.getText(self, "Add text", "Text:")
+            if ok and text:
+                self.add_text(point, text)
+            return
+        if event.button() == Qt.RightButton:
+            if self.image.rect().contains(point.toPoint()):
+                self.colour = self.image.pixelColor(point.toPoint())
+        elif event.button() == Qt.LeftButton:
+            self.keep_history()
+            self.last = point
+            self.stroke(point)
+
+    def mouseMoveEvent(self, event):
+        if self.tool == "Text":
+            if self.selected and self.grab_offset is not None:
+                self.selected["pos"] = (event.position() / self.zoom
+                                        + self.grab_offset)
+                self.update()
+            return
+        if (self.tool == "Brush" and event.buttons() & Qt.LeftButton
+                and self.last is not None):
+            self.stroke(event.position() / self.zoom)
+
+    def undo(self):
+        if self.history:
+            self.image, self.texts = self.history.pop()
+            self.grab_offset = None
+            self.select(None)
+
+    def result(self, with_text=True):
+        flat = self.image.copy()
+        if with_text:
+            painter = QPainter(flat)
+            self.draw_texts(painter)
+            painter.end()
+        out = flat.convertToFormat(QImage.Format_RGBA8888)
+        data = bytearray(out.constBits())
+        data[3::4] = bytes(self.alpha.constBits())[3::4]
+        return QImage(data, out.width(), out.height(), out.bytesPerLine(),
+                      out.format()).copy()
+
+
+def text_files(edited):
+    """The files that keep a texture's text editable."""
+    return edited.with_suffix(".base.png"), edited.with_suffix(".text.json")
+
+
+def load_text(edited):
+    """The picture under the text and the texts, if still up to date."""
+    base, notes = text_files(edited)
+    try:
+        data = json.loads(notes.read_text(encoding="utf-8"))
+        # Recolouring or another app changes the file: the notes are stale
+        if data["hash"] != hashlib.md5(edited.read_bytes()).hexdigest():
+            return None, []
+        texts = [dict(t, pos=QPointF(*t["pos"]), colour=QColor(t["colour"]))
+                 for t in data["texts"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, []
+    picture = QImage(str(base))
+    return (None, []) if picture.isNull() else (picture, texts)
+
+
+def save_text(edited, base, texts):
+    picture, notes = text_files(edited)
+    if not base.save(str(picture)):
+        return
+    rows = [dict(t, pos=[t["pos"].x(), t["pos"].y()],
+                 colour=t["colour"].name()) for t in texts]
+    notes.write_text(json.dumps({
+        "hash": hashlib.md5(edited.read_bytes()).hexdigest(),
+        "texts": rows}), encoding="utf-8")
+
+
+def paint_dialog(parent, start, original, texts=()):
+    """Return (texture, picture under text, texts), or None if cancelled."""
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Paint texture")
+    dialog.resize(820, 680)
+    canvas = PaintCanvas(start, original)
+    canvas.texts = [dict(t) for t in texts]
+    area = QScrollArea()
+    area.setWidget(canvas)
+
+    tools = QHBoxLayout()
+    colour = QPushButton("Colour")
+
+    def pick():
+        chosen = QColorDialog.getColor(canvas.colour, dialog)
+        if chosen.isValid():
+            canvas.colour = chosen
+            canvas.change("colour", QColor(chosen))
+
+    colour.clicked.connect(pick)
+    size = QSpinBox()
+    size.setRange(1, 200)
+    size.setValue(canvas.size_px)
+    def resize_to(n):
+        canvas.size_px = n
+        canvas.change("size", max(8, n))
+
+    size.valueChanged.connect(resize_to)
+    angle = QSpinBox()
+    angle.setRange(-180, 180)
+    angle.setSuffix("°")
+    angle.valueChanged.connect(lambda n: canvas.change("angle", n))
+    mirror = QCheckBox("Mirror")
+    mirror.toggled.connect(lambda on: canvas.change("mirror", on))
+    delete = QPushButton("Delete text")
+    delete.clicked.connect(canvas.delete_text)
+
+    def show_selected():
+        item = canvas.selected
+        for widget in (angle, mirror, delete):
+            widget.setEnabled(bool(item))
+        if item:
+            for widget, setter, value in (
+                    (size, size.setValue, item["size"]),
+                    (angle, angle.setValue, item["angle"]),
+                    (mirror, mirror.setChecked, item["mirror"])):
+                widget.blockSignals(True)
+                setter(value)
+                widget.blockSignals(False)
+            canvas.size_px = item["size"]
+
+    canvas.on_select = show_selected
+    show_selected()
+    restore = QCheckBox("Restore original")
+    restore.toggled.connect(lambda on: setattr(canvas, "restore", on))
+    zoom = QComboBox()
+    for level in (1, 2, 4, 8):
+        zoom.addItem(f"{level}x", level)
+    zoom.setCurrentIndex(max(0, zoom.findData(canvas.zoom)))
+    canvas.set_zoom(zoom.currentData())
+    zoom.currentIndexChanged.connect(
+        lambda _: canvas.set_zoom(zoom.currentData()))
+    undo = QPushButton("Undo")
+    undo.setShortcut("Ctrl+Z")
+    undo.clicked.connect(canvas.undo)
+    tool = QComboBox()
+    tool.addItems(["Brush", "Fill", "Text"])
+    tool.currentTextChanged.connect(canvas.set_tool)
+    canvas.on_tool = tool.setCurrentText
+    spread = QSpinBox()
+    spread.setRange(0, 255)
+    spread.setValue(canvas.tolerance)
+    spread.valueChanged.connect(lambda n: setattr(canvas, "tolerance", n))
+    extra = QHBoxLayout()
+    for widget in (QLabel("Tool"), tool, QLabel("Fill spread"), spread):
+        extra.addWidget(widget)
+    for widget in (QLabel("Rotate"), angle, mirror, delete):
+        extra.addWidget(widget)
+    extra.addStretch()
+    for widget in (colour, QLabel("Size"), size, restore,
+                   QLabel("Zoom"), zoom, undo):
+        tools.addWidget(widget)
+
+    buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout = QVBoxLayout(dialog)
+    layout.addLayout(extra)
+    layout.addLayout(tools)
+    layout.addWidget(area)
+    layout.addWidget(label("Text tool: click to add, drag to move, double-click to edit. "
+                           "Right-click picks a colour."))
+    layout.addWidget(buttons)
+    if dialog.exec() != QDialog.Accepted:
+        return None
+    return canvas.result(), canvas.result(with_text=False), canvas.texts
 
 
 class Window(QWidget):
@@ -677,6 +1054,9 @@ class Window(QWidget):
         self.startup.currentIndexChanged.connect(
             lambda n: config().setValue("classic", n))
         options.addRow("At startup", self.startup)
+        again = QPushButton("Run first-time setup again")
+        again.clicked.connect(self.first_setup)
+        options.addRow("", again)
         add_page("Settings", settings_page)
         page = QWidget()
         box = QVBoxLayout(page)
@@ -687,7 +1067,8 @@ class Window(QWidget):
         self.textures.setResizeMode(QListWidget.Adjust)
         self.textures.setIconSize(QSize(96, 96))
         box.addWidget(self.textures)
-        box.addLayout(button_row(("Recolour", self.recolour),
+        box.addLayout(button_row(("Paint", self.paint_texture),
+                                 ("Recolour", self.recolour),
                                  ("Use my picture", self.swap_texture),
                                  ("Edit in another app", self.edit_texture)))
         add_page("Textures", page)
@@ -858,7 +1239,12 @@ class Window(QWidget):
             except (OSError, subprocess.CalledProcessError):
                 failed += 1
                 continue
-            item = QListWidgetItem(QIcon(str(png)), source.stem)
+            edited = self.edit_path(source.stem)
+            shown = edited if edited.is_file() else png
+            # The data stays the original, so recolouring starts fresh
+            item = QListWidgetItem(QIcon(str(shown)), source.stem)
+            if edited.is_file():
+                item.setToolTip("Edited by you")
             item.setData(Qt.UserRole, str(png))
             self.textures.addItem(item)
         QApplication.restoreOverrideCursor()
@@ -867,17 +1253,21 @@ class Window(QWidget):
                 self, "Textures",
                 f"{self.textures.count()} loaded, {failed} failed.\n{folder}")
 
+    def edit_path(self, texture):
+        """Where your edited version of a texture is kept."""
+        documents = QStandardPaths.writableLocation(
+            QStandardPaths.DocumentsLocation)
+        return (Path(documents) / "SSBUMM" / "textures"
+                / FIGHTERS[self.fighter.currentText()]
+                / self.slot.currentText() / f"{texture}.png")
+
     def working_copy(self):
         """An editable PNG of the selected texture, named like the original."""
         item = self.textures.currentItem()
         if not item:
             QMessageBox.warning(self, "No texture", "Select a texture first.")
             return None
-        documents = QStandardPaths.writableLocation(
-            QStandardPaths.DocumentsLocation)
-        copy = (Path(documents) / "SSBUMM" / "textures"
-                / FIGHTERS[self.fighter.currentText()]
-                / self.slot.currentText() / f"{item.text()}.png")
+        copy = self.edit_path(item.text())
         try:
             copy.parent.mkdir(parents=True, exist_ok=True)
             if not copy.exists():
@@ -898,6 +1288,35 @@ class Window(QWidget):
         if [str(copy), None, who, slot] not in self.entries():
             self.add_item("In-match skin", str(copy), str(copy), None,
                           who, slot)
+
+    def paint_texture(self):
+        item = self.textures.currentItem()
+        if not item:
+            QMessageBox.warning(self, "No texture", "Select a texture first.")
+            return
+        original = QImage(item.data(Qt.UserRole))
+        edited = self.edit_path(item.text())
+        start = QImage(str(edited)) if edited.is_file() else original
+        if start.size() != original.size() or start.isNull():
+            QMessageBox.warning(
+                self, "Cannot paint",
+                f"The edited file does not match the original:\n{edited}")
+            return
+        base, texts = load_text(edited)
+        painted = paint_dialog(self, start if base is None else base,
+                               original, texts)
+        if painted is None:
+            return
+        picture, base, texts = painted
+        copy = self.working_copy()
+        if copy:
+            self.use_texture(copy, picture)
+            try:
+                save_text(copy, base, texts)
+            except OSError as error:
+                QMessageBox.warning(self, "Text not kept editable",
+                                    str(error))
+            item.setToolTip("Edited by you")
 
     def recolour(self):
         copy = self.working_copy()
@@ -930,6 +1349,40 @@ class Window(QWidget):
         if copy:
             self.use_texture(copy)
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(copy)))
+
+    def first_setup(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Welcome to SSBUMM")
+        dialog.resize(560, 360)
+        box = QVBoxLayout(dialog)
+        box.addWidget(label("Set up SSBUMM", "title"))
+        for heading, help_text, key, match in (
+                ("1. Ultimate Tex (needed for portraits and textures)",
+                 "Choose the folder you downloaded it to.",
+                 "tex_tool", find_tool),
+                ("2. Game files (optional)",
+                 "Choose the folder with your extracted 'fighter' folder.",
+                 "game_folder", find_game)):
+            box.addWidget(label(heading, "heading"))
+            box.addWidget(label(help_text))
+            button = QPushButton("Choose folder")
+            shown = label(config().value(key, "") or "Not set")
+
+            def choose(_, k=key, m=match, out=shown):
+                self.locate(k, m)
+                out.setText(config().value(k, "") or "Not set")
+
+            button.clicked.connect(choose)
+            box.addWidget(button)
+            box.addWidget(shown)
+        box.addStretch()
+        done = QPushButton("Finish")
+        done.setObjectName("primary")
+        done.clicked.connect(dialog.accept)
+        box.addWidget(done)
+        dialog.exec()
+        # Closing the window counts too; Settings can run this again
+        config().setValue("setup_done", 1)
 
     def recent(self):
         saved = json.loads(config().value("recent", "[]"))
@@ -1453,6 +1906,8 @@ if __name__ == "__main__":
     app.setWindowIcon(QIcon(logo()))
     window = Window()
     window.show()
+    if not (config().value("setup_done") or config().value("tex_tool")):
+        window.first_setup()
     if window.startup.currentIndex() == 0:
         window.show_projects()
     sys.exit(app.exec())
